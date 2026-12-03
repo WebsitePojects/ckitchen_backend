@@ -27,6 +27,7 @@ import { createPurchasingRouter } from "./modules/purchasing/routes.js";
 import { createReportsRouter } from "./modules/reports/routes.js";
 import { createAdminRouter } from "./modules/admin/routes.js";
 import { createMeRouter } from "./modules/me/routes.js";
+import { createTeamRouter } from "./modules/team/routes.js";
 import { createDiscountsRouter } from "./modules/discounts/routes.js";
 import { createCommercialTermsRouter } from "./modules/commercial-terms/routes.js";
 import { createStockReturnsRouter } from "./modules/stock-returns/routes.js";
@@ -177,6 +178,7 @@ export function createApp(db: DB, hub: RealtimeHub = createNoopHub(), options: A
   app.use("/api/v1", createReportsRouter(scopedDb));
   app.use("/api/v1", createAdminRouter(scopedDb));
   app.use("/api/v1", createMeRouter(scopedDb));
+  app.use("/api/v1", createTeamRouter(scopedDb));
   app.use("/api/v1", createDiscountsRouter(scopedDb));
   app.use("/api/v1", createCommercialTermsRouter(scopedDb));
   app.use("/api/v1", createStockReturnsRouter(scopedDb, hub));

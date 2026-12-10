@@ -46,6 +46,8 @@ import type { Express } from "express";
 import { createApp } from "../src/app.js";
 import { createDb, type DB } from "../src/db/client.js";
 import { seed } from "../src/db/seed.js";
+import { sql } from "drizzle-orm";
+import { getBrandsAnalytics } from "../src/modules/analytics/service.js";
 
 // ---------------------------------------------------------------------------
 // Shared state
@@ -926,5 +928,79 @@ describe("GET /api/v1/analytics/products", () => {
       .query({ from: FROM2, to: TO2 });
 
     expect(res.status).toBe(401);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// getBrandsAnalytics — truthfulness rules (own DB so seeded brands can't leak in)
+// ---------------------------------------------------------------------------
+
+describe("getBrandsAnalytics ranking truthfulness", () => {
+  let tdb: DB;
+  let tapp: Express;
+  let token: string;
+  let stationId: string;
+
+  async function mkBrand(name: string): Promise<string> {
+    const res = await request(tapp).post("/api/v1/brands").set("Authorization", `Bearer ${token}`).send({ name, color: "#123456" });
+    expect(res.status).toBe(201);
+    return res.body.id as string;
+  }
+
+  async function orderFor(brandId: string, ref: string, price: string, placedAt = "2026-02-10T10:00:00.000Z") {
+    const m = await request(tapp).post(`/api/v1/brands/${brandId}/menu`).set("Authorization", `Bearer ${token}`)
+      .send({ name: `item-${ref}`, price, station_id: stationId });
+    expect(m.status).toBe(201);
+    const o = await request(tapp).post("/api/v1/ingest/order").set("Authorization", `Bearer ${token}`).send({
+      brand_id: brandId, aggregator: "OTHER", external_ref: ref, placed_at: placedAt,
+      allow_oversell: true, items: [{ menu_item_id: m.body.id, qty: 1 }],
+    });
+    expect(o.status).toBe(201);
+  }
+
+  const RANGE = { from: "2026-02-10T00:00:00.000Z", to: "2026-02-10T23:59:59.999Z" };
+
+  beforeAll(async () => {
+    tdb = createDb().db;
+    await seed(tdb);
+    tapp = createApp(tdb);
+    const login = await request(tapp).post("/api/v1/auth/login").send({ email: "admin@cloudkitchen.local", password: "admin123" });
+    token = login.body.token as string;
+    const st = await request(tapp).get("/api/v1/stations").set("Authorization", `Bearer ${token}`);
+    stationId = (st.body as Array<{ id: string }>)[0].id;
+    // Park every seeded brand so only this suite's brands are ranked.
+    await tdb.execute(sql`UPDATE brand SET is_active = false`);
+  }, 60_000);
+
+  it("all-zero range: active brands listed, none flagged weakest; inactive-without-orders absent", async () => {
+    const a = await mkBrand("ZT_Active1");
+    await mkBrand("ZT_Active2");
+    const dead = await mkBrand("ZT_Dead");
+    await request(tapp).patch(`/api/v1/brands/${dead}`).set("Authorization", `Bearer ${token}`).send({ is_active: false });
+
+    const rows = await getBrandsAnalytics(tdb, RANGE.from, RANGE.to);
+    expect(rows.map((r) => r.name)).toEqual(["ZT_Active1", "ZT_Active2"]); // name ASC tie-break
+    expect(rows.every((r) => r.revenue === 0)).toBe(true);
+    expect(rows.some((r) => r.is_weakest)).toBe(false);
+    expect(rows.some((r) => r.brand_id === dead)).toBe(false);
+    expect(rows[0].brand_id).toBe(a);
+  });
+
+  it("inactive brand with an order in range stays visible; weakest is last; ties order deterministically", async () => {
+    const lapsed = await mkBrand("ZT_Lapsed");
+    await orderFor(lapsed, "ZT-L1", "50");
+    await request(tapp).patch(`/api/v1/brands/${lapsed}`).set("Authorization", `Bearer ${token}`).send({ is_active: false });
+    const big = await mkBrand("ZT_Big");
+    await orderFor(big, "ZT-B1", "500");
+
+    const rows = await getBrandsAnalytics(tdb, RANGE.from, RANGE.to);
+    const names = rows.map((r) => r.name);
+    expect(names).toEqual(["ZT_Big", "ZT_Lapsed", "ZT_Active1", "ZT_Active2"]);
+    expect(rows.filter((r) => r.is_weakest).map((r) => r.name)).toEqual(["ZT_Active2"]);
+
+    // Outside the order's day the lapsed brand has no history -> hidden again.
+    const other = await getBrandsAnalytics(tdb, "2026-03-01T00:00:00.000Z", "2026-03-01T23:59:59.999Z");
+    expect(other.some((r) => r.name === "ZT_Lapsed")).toBe(false);
+    expect(other.some((r) => r.is_weakest)).toBe(false);
   });
 });

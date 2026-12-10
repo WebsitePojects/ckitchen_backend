@@ -120,10 +120,11 @@ const DEFAULT_TO = new Date("2099-12-31T23:59:59.999Z");
 
 /**
  * Per-brand revenue, order count, avg order value for the date range,
- * ranked top→weak by revenue.  The last entry is flagged `is_weakest=true`.
+ * ranked by revenue DESC, order_count DESC, name ASC.  The last entry is
+ * flagged `is_weakest=true` only when the range has revenue and >= 2 brands.
  *
- * Uses LEFT JOIN ON date-range condition so brands with zero orders in range
- * still appear with revenue=0 and order_count=0.
+ * Uses LEFT JOIN ON date-range condition so active brands with zero orders in
+ * range still appear with revenue=0; inactive brands appear only with orders.
  */
 export async function getBrandsAnalytics(
   db: DB,
@@ -152,8 +153,11 @@ export async function getBrandsAnalytics(
           AND o.status <> 'CANCELLED'
           ${orderScopeSql(scope)}
     WHERE TRUE ${brandScopeSql(scope)}
-    GROUP BY b.id, b.name
-    ORDER BY COALESCE(SUM(o.total::numeric), 0) DESC NULLS LAST
+    GROUP BY b.id, b.name, b.is_active
+    -- Deactivated brands only appear when they have real history in range,
+    -- so reports never hide revenue but also never rank retired brands at 0.
+    HAVING b.is_active OR COUNT(o.id) > 0
+    ORDER BY COALESCE(SUM(o.total::numeric), 0) DESC, COUNT(o.id) DESC, b.name ASC
   `);
 
   type BrandRow = {
@@ -166,6 +170,10 @@ export async function getBrandsAnalytics(
 
   const rows = toRows<BrandRow>(raw);
   const total = rows.length;
+  // "Weakest" is only meaningful when there is revenue to compare and at least
+  // two brands to compare it across; an all-zero range has no weakest brand.
+  const hasRevenue = rows.some((row) => Number(row.revenue) > 0);
+  const canFlagWeakest = hasRevenue && total >= 2;
 
   return rows.map((row, idx) => ({
     brand_id: row.brand_id,
@@ -173,8 +181,7 @@ export async function getBrandsAnalytics(
     revenue: Number(row.revenue),
     order_count: Number(row.order_count),
     avg_order_value: Number(row.avg_order_value),
-    // The last entry (lowest revenue) is the weakest; guard total > 0
-    is_weakest: total > 0 && idx === total - 1,
+    is_weakest: canFlagWeakest && idx === total - 1,
   }));
 }
 

@@ -39,7 +39,9 @@ import { isUniqueViolation } from "../../db/pg-errors.js";
 import { audit } from "../ems/audit.js";
 import { postLedger } from "../inventory/ledger.js";
 import { findDuplicateReceivingReport } from "../inventory/receive-dedupe.js";
+import { toRows } from "../../db/rows.js";
 import { docNo } from "./doc-no.js";
+import { buildPurchaseOrderPdf } from "./po-pdf.js";
 import {
   BUDGET_ENFORCEMENT,
   computeCommitted,
@@ -573,6 +575,50 @@ export function createPurchasingRouter(db: DB): Router {
     }
     const lines = await db.select().from(purchaseOrderLines).where(eq(purchaseOrderLines.poId, id));
     res.json({ ...po, lines });
+  });
+
+  // Supplier copy. Read-only GET: same guards as the PO detail read above.
+  router.get("/purchase-orders/:id/pdf", requireAuth, requireRole(...PURCHASING_READ_ROLES), async (req, res) => {
+    const id = paramAsString(req.params.id);
+    const [po] = isUuid(id) ? await db.select().from(purchaseOrders).where(eq(purchaseOrders.id, id)) : [];
+    if (!po) {
+      sendError(res, 404, "NOT_FOUND", "Purchase order not found.");
+      return;
+    }
+    const [supplier] = await db.select().from(suppliers).where(eq(suppliers.id, po.supplierId));
+    const lines = await db
+      .select({
+        itemName: ingredients.name,
+        unit: ingredients.unit,
+        quantity: purchaseOrderLines.quantity,
+        unitCost: purchaseOrderLines.unitCost,
+      })
+      .from(purchaseOrderLines)
+      .innerJoin(ingredients, eq(ingredients.id, purchaseOrderLines.ingredientId))
+      .where(eq(purchaseOrderLines.poId, id))
+      .orderBy(ingredients.name);
+    // tenant_id exists on every workspace table (migration 0047) but is not declared in the TS schema.
+    const [buyer] = toRows<{ name: string }>(
+      await db.execute(sql`SELECT t.name FROM tenant t JOIN purchase_order po ON po.tenant_id = t.id WHERE po.id = ${id}`),
+    );
+    const pdf = await buildPurchaseOrderPdf({
+      buyerName: buyer?.name ?? "ORION",
+      poNo: po.poNo,
+      status: po.status,
+      createdAt: po.createdAt,
+      notes: po.notes,
+      supplier: {
+        name: supplier?.name ?? "Unknown supplier",
+        contactName: supplier?.contactName ?? null,
+        contactPhone: supplier?.contactPhone ?? null,
+        email: supplier?.email ?? null,
+        address: supplier?.address ?? null,
+      },
+      lines,
+    });
+    res.setHeader("Content-Type", "application/pdf");
+    res.setHeader("Content-Disposition", `attachment; filename="${po.poNo.replace(/[^\w.-]/g, "_")}.pdf"`);
+    res.send(pdf);
   });
 
   router.post("/purchase-orders/:id/send", requireAuth, requireRole(...PO_ROLES), async (req, res) => {

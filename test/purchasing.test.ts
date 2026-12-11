@@ -145,6 +145,43 @@ describe("Purchase Order", () => {
   });
 });
 
+describe("Purchase Order PDF", () => {
+  it("returns a PDF attachment for a purchasing reader", async () => {
+    const res = await request(app)
+      .get(`/api/v1/purchase-orders/${poId}/pdf`)
+      .set("Authorization", `Bearer ${purchToken}`)
+      .buffer(true)
+      .parse((r, cb) => {
+        const chunks: Buffer[] = [];
+        r.on("data", (c: Buffer) => chunks.push(c));
+        r.on("end", () => cb(null, Buffer.concat(chunks)));
+      });
+    expect(res.status).toBe(200);
+    expect(res.headers["content-type"]).toMatch(/application\/pdf/);
+    expect(res.headers["content-disposition"]).toMatch(/attachment; filename="PO-[^"]+\.pdf"/);
+    expect((res.body as Buffer).subarray(0, 4).toString()).toBe("%PDF");
+  });
+
+  it("404 for an unknown or malformed id", async () => {
+    const unknown = await request(app)
+      .get("/api/v1/purchase-orders/00000000-0000-0000-0000-000000000000/pdf")
+      .set("Authorization", `Bearer ${purchToken}`);
+    expect(unknown.status).toBe(404);
+    const malformed = await request(app).get("/api/v1/purchase-orders/not-a-uuid/pdf").set("Authorization", `Bearer ${purchToken}`);
+    expect(malformed.status).toBe(404);
+  });
+
+  it("401 without a token", async () => {
+    const res = await request(app).get(`/api/v1/purchase-orders/${poId}/pdf`);
+    expect(res.status).toBe(401);
+  });
+
+  it("403 for a role without purchase-order read access (kitchen crew)", async () => {
+    const res = await request(app).get(`/api/v1/purchase-orders/${poId}/pdf`).set("Authorization", `Bearer ${kitchenToken}`);
+    expect(res.status).toBe(403);
+  });
+});
+
 describe("Receiving (posts ledger + stock)", () => {
   it("403 when a non-warehouse role tries to receive", async () => {
     const res = await request(app)
